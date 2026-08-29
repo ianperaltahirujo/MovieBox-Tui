@@ -155,10 +155,19 @@ pub struct AppState {
     pub tv_wizard_options: Vec<String>,
     pub tv_wizard_selected_idx: usize,
     pub tv_wizard_selections: std::collections::HashSet<String>,
+
+    pub watch_progress: Vec<crate::tui::watch_progress::WatchEntry>,
+    pub continue_watching_state: ListState,
 }
 
 impl Default for AppState {
     fn default() -> Self {
+        let watch_progress = crate::tui::watch_progress::load();
+        let mut continue_watching_state = ListState::default();
+        if !watch_progress.is_empty() {
+            continue_watching_state.select(Some(0));
+        }
+
         Self {
             active_provider: ProviderKind::MovieBox,
             provider_generation: 0,
@@ -260,6 +269,9 @@ impl Default for AppState {
             ],
             tv_wizard_selected_idx: 0,
             tv_wizard_selections: std::collections::HashSet::new(),
+
+            watch_progress,
+            continue_watching_state,
         }
     }
 }

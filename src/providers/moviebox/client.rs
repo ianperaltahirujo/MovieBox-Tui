@@ -74,6 +74,14 @@ impl MovieBoxClient {
         &self.client
     }
 
+    /// The spoofed Android app user agent used for signed API requests.
+    /// Cover/poster image CDNs behind the same hosts reject the generic
+    /// `MovieBox-Tui` identifier a plain image GET would otherwise send, so
+    /// image fetches need to present this same identity too.
+    pub fn user_agent(&self) -> &str {
+        &self.user_agent
+    }
+
     pub async fn init(&self) -> Result<(), ScraperError> {
         let path = "/wefeed-mobile-bff/tab-operating?page=1&tabId=0&version=";
         let _ = self.get(path).await?;

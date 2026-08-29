@@ -56,6 +56,7 @@ pub enum Action {
     ToggleThemePopup,
     SelectTheme(String),
     LaunchMpv(String, Option<String>),
+    UpdateWatchProgress(crate::tui::watch_progress::WatchEntry),
     PlayersDetected(Vec<crate::tui::state::PlayerKind>),
     DownloadStream(Option<String>),
     StartDownload(Option<String>, Option<String>),

@@ -86,6 +86,65 @@ fn search_hint(view: SearchViewState, width: u16, theme: &Theme) -> Line<'static
     Line::from(spans).centered()
 }
 
+/// Picks the MOVIEBOX wordmark art, its rendered width, and the number of
+/// text rows it takes up, sized to fit the terminal (falling back to
+/// smaller block-glyph renderings when there isn't room for the full
+/// box-drawing wordmark). Shared with the startup screen so both show the
+/// same logo.
+pub fn logo_art(is_narrow: bool, is_wide: bool, is_tv_mode: bool) -> (String, u16, u16) {
+    let height = if is_narrow { 2 } else if is_wide { 6 } else { 4 };
+
+    let text = if is_narrow {
+        if is_tv_mode {
+            "█▀▄▀█ █▀█ █ █ █ █▀▀ █▀▄ █▀█ ▀▄▀\n█ ▀ █ █▄█ ▀▄▀ █ ██▄ █▄▀ █▄█ █ █TV".to_string()
+        } else {
+            "█▀▄▀█ █▀█ █ █ █ █▀▀ █▀▄ █▀█ ▀▄▀\n█ ▀ █ █▄█ ▀▄▀ █ ██▄ █▄▀ █▄█ █ █".to_string()
+        }
+    } else if is_wide {
+        if is_tv_mode {
+            r"███╗   ███╗  ██████╗  ██╗   ██╗ ██╗ ███████╗ ██████╗   ██████╗  ██╗  ██╗
+████╗ ████║ ██╔═══██╗ ██║   ██║ ██║ ██╔════╝ ██╔══██╗ ██╔═══██╗ ╚██╗██╔╝
+██╔████╔██║ ██║   ██║ ██║   ██║ ██║ █████╗   ██████╔╝ ██║   ██║  ╚███╔╝
+██║╚██╔╝██║ ██║   ██║ ╚██╗ ██╔╝ ██║ ██╔══╝   ██╔══██╗ ██║   ██║  ██╔██╗ TV
+██║ ╚═╝ ██║ ╚██████╔╝  ╚████╔╝  ██║ ███████╗ ██████╔╝ ╚██████╔╝ ██╔╝ ██╗
+╚═╝     ╚═╝  ╚═════╝    ╚═══╝   ╚═╝ ╚══════╝ ╚═════╝   ╚═════╝  ╚═╝  ╚═╝"
+                .to_string()
+        } else {
+            r"███╗   ███╗  ██████╗  ██╗   ██╗ ██╗ ███████╗ ██████╗   ██████╗  ██╗  ██╗
+████╗ ████║ ██╔═══██╗ ██║   ██║ ██║ ██╔════╝ ██╔══██╗ ██╔═══██╗ ╚██╗██╔╝
+██╔████╔██║ ██║   ██║ ██║   ██║ ██║ █████╗   ██████╔╝ ██║   ██║  ╚███╔╝
+██║╚██╔╝██║ ██║   ██║ ╚██╗ ██╔╝ ██║ ██╔══╝   ██╔══██╗ ██║   ██║  ██╔██╗
+██║ ╚═╝ ██║ ╚██████╔╝  ╚████╔╝  ██║ ███████╗ ██████╔╝ ╚██████╔╝ ██╔╝ ██╗
+╚═╝     ╚═╝  ╚═════╝    ╚═══╝   ╚═╝ ╚══════╝ ╚═════╝   ╚═════╝  ╚═╝  ╚═╝"
+                .to_string()
+        }
+    } else if is_tv_mode {
+        r"  __  __  ___  __   __ ___  ___  ___   ___  __  __
+ |  \/  |/ _ \ \ \ / /|_ _|| __|| _ ) / _ \ \ \/ /
+ | |\/| | (_) | \ V /  | | | _| | _ \| (_) | >  <  TV
+ |_|  |_|\___/   \_/  |___||___||___/ \___/ /_/\_\ "
+            .to_string()
+    } else {
+        r"  __  __  ___  __   __ ___  ___  ___   ___  __  __
+ |  \/  |/ _ \ \ \ / /|_ _|| __|| _ ) / _ \ \ \/ /
+ | |\/| | (_) | \ V /  | | | _| | _ \| (_) | >  <
+ |_|  |_|\___/   \_/  |___||___||___/ \___/ /_/\_\ "
+            .to_string()
+    };
+
+    let width: u16 = if is_narrow {
+        if is_tv_mode { 33 } else { 31 }
+    } else if is_wide {
+        if is_tv_mode { 75 } else { 73 }
+    } else if is_tv_mode {
+        57
+    } else {
+        55
+    };
+
+    (text, width, height)
+}
+
 fn centered_width(area: Rect, maximum: u16) -> Rect {
     let width = area.width.min(maximum).max(1);
     Rect {
@@ -93,6 +152,74 @@ fn centered_width(area: Rect, maximum: u16) -> Rect {
         width,
         ..area
     }
+}
+
+fn format_remaining(secs: f64) -> String {
+    let secs = secs.max(0.0) as u64;
+    let hours = secs / 3600;
+    let minutes = (secs % 3600) / 60;
+    if hours > 0 {
+        format!("{hours}h {minutes}m left")
+    } else {
+        format!("{}m left", minutes.max(1))
+    }
+}
+
+fn draw_continue_watching(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
+    if state.watch_progress.is_empty() || area.height < 3 || area.width < 20 {
+        return;
+    }
+
+    let cw_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(15),
+            Constraint::Percentage(70),
+            Constraint::Percentage(15),
+        ])
+        .split(area);
+    let cw_height = (state.watch_progress.len() as u16 + 2).min(cw_chunks[1].height);
+    let cw_area = Rect {
+        height: cw_height,
+        ..cw_chunks[1]
+    };
+
+    let items: Vec<ratatui::widgets::ListItem> = state
+        .watch_progress
+        .iter()
+        .map(|entry| {
+            let ep_tag = match (entry.season, entry.episode) {
+                (Some(s), Some(e)) => format!(" S{s}E{e}"),
+                _ => String::new(),
+            };
+            let pct = (entry.fraction_watched() * 100.0).round() as u32;
+            let line = format!(
+                "{}{ep_tag} — {pct}% watched, {}",
+                entry.title,
+                format_remaining(entry.remaining_secs())
+            );
+            ratatui::widgets::ListItem::new(line)
+        })
+        .collect();
+
+    let list = ratatui::widgets::List::new(items)
+        .block(
+            Block::default()
+                .borders(ratatui::widgets::Borders::ALL)
+                .border_type(if state.basic_terminal {
+                    ratatui::widgets::BorderType::Plain
+                } else {
+                    ratatui::widgets::BorderType::Rounded
+                })
+                .title(" Continue Watching ")
+                .title_style(theme.title)
+                .border_style(theme.border),
+        )
+        .style(theme.text)
+        .highlight_symbol(if state.basic_terminal { "> " } else { "▌ " })
+        .highlight_style(theme.highlight);
+
+    frame.render_stateful_widget(list, cw_area, &mut state.continue_watching_state);
 }
 
 fn search_deck_width(area: Rect, state: &AppState, landing: bool) -> u16 {
@@ -321,63 +448,14 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             return;
         }
 
-        let is_narrow = area.width < 100 || area.height < 28 || state.basic_terminal;
-        let is_wide = area.width >= 120 && area.height >= 32 && !state.basic_terminal;
-        let logo_height = if is_narrow {
-            2
-        } else if is_wide {
-            6
-        } else {
-            4
-        };
-
-        let logo_text = if is_narrow {
-            if state.is_tv_mode {
-                "█▀▄▀█ █▀█ █ █ █ █▀▀ █▀▄ █▀█ ▀▄▀\n█ ▀ █ █▄█ ▀▄▀ █ ██▄ █▄▀ █▄█ █ █TV".to_string()
-            } else {
-                "█▀▄▀█ █▀█ █ █ █ █▀▀ █▀▄ █▀█ ▀▄▀\n█ ▀ █ █▄█ ▀▄▀ █ ██▄ █▄▀ █▄█ █ █".to_string()
-            }
-        } else if is_wide {
-            if state.is_tv_mode {
-                r"███╗   ███╗  ██████╗  ██╗   ██╗ ██╗ ███████╗ ██████╗   ██████╗  ██╗  ██╗
-████╗ ████║ ██╔═══██╗ ██║   ██║ ██║ ██╔════╝ ██╔══██╗ ██╔═══██╗ ╚██╗██╔╝
-██╔████╔██║ ██║   ██║ ██║   ██║ ██║ █████╗   ██████╔╝ ██║   ██║  ╚███╔╝ 
-██║╚██╔╝██║ ██║   ██║ ╚██╗ ██╔╝ ██║ ██╔══╝   ██╔══██╗ ██║   ██║  ██╔██╗ TV
-██║ ╚═╝ ██║ ╚██████╔╝  ╚████╔╝  ██║ ███████╗ ██████╔╝ ╚██████╔╝ ██╔╝ ██╗
-╚═╝     ╚═╝  ╚═════╝    ╚═══╝   ╚═╝ ╚══════╝ ╚═════╝   ╚═════╝  ╚═╝  ╚═╝"
-                    .to_string()
-            } else {
-                r"███╗   ███╗  ██████╗  ██╗   ██╗ ██╗ ███████╗ ██████╗   ██████╗  ██╗  ██╗
-████╗ ████║ ██╔═══██╗ ██║   ██║ ██║ ██╔════╝ ██╔══██╗ ██╔═══██╗ ╚██╗██╔╝
-██╔████╔██║ ██║   ██║ ██║   ██║ ██║ █████╗   ██████╔╝ ██║   ██║  ╚███╔╝ 
-██║╚██╔╝██║ ██║   ██║ ╚██╗ ██╔╝ ██║ ██╔══╝   ██╔══██╗ ██║   ██║  ██╔██╗ 
-██║ ╚═╝ ██║ ╚██████╔╝  ╚████╔╝  ██║ ███████╗ ██████╔╝ ╚██████╔╝ ██╔╝ ██╗
-╚═╝     ╚═╝  ╚═════╝    ╚═══╝   ╚═╝ ╚══════╝ ╚═════╝   ╚═════╝  ╚═╝  ╚═╝"
-                    .to_string()
-            }
-        } else {
-            if state.is_tv_mode {
-                r"  __  __  ___  __   __ ___  ___  ___   ___  __  __ 
- |  \/  |/ _ \ \ \ / /|_ _|| __|| _ ) / _ \ \ \/ / 
- | |\/| | (_) | \ V /  | | | _| | _ \| (_) | >  <  TV
- |_|  |_|\___/   \_/  |___||___||___/ \___/ /_/\_\ "
-                    .to_string()
-            } else {
-                r"  __  __  ___  __   __ ___  ___  ___   ___  __  __ 
- |  \/  |/ _ \ \ \ / /|_ _|| __|| _ ) / _ \ \ \/ / 
- | |\/| | (_) | \ V /  | | | _| | _ \| (_) | >  <  
- |_|  |_|\___/   \_/  |___||___||___/ \___/ /_/\_\ "
-                    .to_string()
-            }
-        };
-
-        let logo_width: u16 = if is_narrow {
-            if state.is_tv_mode { 33 } else { 31 }
-        } else if is_wide {
-            if state.is_tv_mode { 75 } else { 73 }
-        } else {
-            if state.is_tv_mode { 57 } else { 55 }
-        };
+        // The full box-drawing wordmark only needs ~73 columns, so show it
+        // whenever there's room rather than gating it behind a tall
+        // terminal too; only fall back to the compact glyph rendering when
+        // the terminal is genuinely narrow or lacks full unicode/color
+        // support.
+        let is_wide = !state.basic_terminal && area.width >= 85;
+        let is_narrow = !is_wide;
+        let (logo_text, logo_width, logo_height) = logo_art(is_narrow, is_wide, state.is_tv_mode);
         let suggestions_open =
             state.input_mode == InputMode::Editing && !state.search_suggestions.is_empty();
         let vertical_chunks = Layout::default()
@@ -517,6 +595,14 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
                     Paragraph::new(context).alignment(Alignment::Center),
                     context_area,
                 );
+            }
+
+            if view == SearchViewState::Empty
+                && !suggestions_open
+                && !state.is_tv_mode
+                && !state.watch_progress.is_empty()
+            {
+                draw_continue_watching(frame, vertical_chunks[7], state, theme);
             }
 
             let footer = Line::from(vec![

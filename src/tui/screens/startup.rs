@@ -8,7 +8,15 @@ use ratatui::{
 };
 
 pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
-    let panel = centered_rect(68.min(area.width.saturating_sub(4)), 10, area);
+    let is_wide = !state.basic_terminal && area.width >= 85;
+    let is_narrow = !is_wide;
+    let (logo_text, logo_width, logo_height) = super::home::logo_art(is_narrow, is_wide, false);
+
+    let panel_width = (logo_width + 8)
+        .min(area.width.saturating_sub(4))
+        .max(40);
+    let panel_height = (logo_height + 7).min(area.height.saturating_sub(2));
+    let panel = centered_rect(panel_width, panel_height, area);
     let block = Block::default()
         .title(Line::from(vec![
             Span::styled(" MOVIEBOX ", theme.title),
@@ -25,11 +33,37 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(0),
+            Constraint::Length(logo_height),
             Constraint::Length(1),
-            Constraint::Min(0),
+            Constraint::Length(1),
+            Constraint::Length(1),
         ])
         .split(inner);
+
+    let logo_pad = inner.width.saturating_sub(logo_width) / 2;
+    let logo_rect = Rect {
+        x: inner.x + logo_pad,
+        width: logo_width.min(inner.width),
+        ..rows[0]
+    };
+    frame.render_widget(
+        Paragraph::new(logo_text)
+            .alignment(Alignment::Left)
+            .style(theme.title),
+        logo_rect,
+    );
+
+    let version_rect = Rect {
+        x: inner.x + logo_pad,
+        width: logo_width.min(inner.width),
+        ..rows[1]
+    };
+    frame.render_widget(
+        Paragraph::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+            .alignment(Alignment::Right)
+            .style(theme.text_dim.add_modifier(Modifier::BOLD)),
+        version_rect,
+    );
 
     let dots = match (state.tick_count / 4) % 4 {
         0 => "",
@@ -44,7 +78,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             theme.text,
         )]))
         .alignment(Alignment::Center),
-        rows[1],
+        rows[3],
     );
 
     let footer = Rect {

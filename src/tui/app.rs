@@ -43,6 +43,16 @@ pub fn clean_moviebox_title(raw_title: &str) -> String {
     raw_title[..end].trim_end().to_string()
 }
 
+/// Identifies which title/episode is about to play, so playback progress
+/// can be attributed to it and saved as "Continue Watching".
+struct ResumeContext {
+    subject_id: String,
+    resource_id: String,
+    title: String,
+    season: Option<usize>,
+    episode: Option<usize>,
+}
+
 pub struct App {
     state: AppState,
     theme: Theme,
@@ -50,6 +60,7 @@ pub struct App {
     fourk_client: FourKHdHubClient,
     action_sender: mpsc::UnboundedSender<Action>,
     action_receiver: mpsc::UnboundedReceiver<Action>,
+    active_trackers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Default for App {
@@ -108,6 +119,7 @@ impl App {
             fourk_client: FourKHdHubClient::new(),
             action_sender,
             action_receiver,
+            active_trackers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -153,15 +165,37 @@ impl App {
         subtitle: Option<String>,
         headers: Vec<(String, String)>,
     ) {
+        use crate::tui::state::PlayerKind;
+
         let client = self.client.http_client().clone();
         let sender = self.action_sender.clone();
+        let active_trackers = self.active_trackers.clone();
+
+        // Resume from where playback last left off, if we have progress
+        // saved for this exact movie/episode, and set up this launch's
+        // tracking endpoints so position updates can be polled afterwards.
+        let resume_ctx = self.resume_context();
+        let resume_secs = resume_ctx.as_ref().and_then(|ctx| {
+            self.state
+                .watch_progress
+                .iter()
+                .find(|e| e.resource_id == ctx.resource_id)
+                .map(|e| e.position_secs)
+        });
+        let pid = std::process::id();
+        let mpv_ipc_path = crate::tui::player_ipc::mpv_ipc_path(pid);
+        let vlc_http = crate::tui::player_ipc::vlc_http_endpoint(pid);
+        let resume_options = crate::tui::player::ResumeOptions {
+            position_secs: resume_secs,
+            mpv_ipc_path: matches!(kind, PlayerKind::Mpv).then(|| mpv_ipc_path.clone()),
+            vlc_http: matches!(kind, PlayerKind::Vlc).then(|| vlc_http.clone()),
+        };
+
         tokio::spawn(async move {
             let mut local_subtitle = subtitle.clone();
             let mut temporary_subtitle = None;
-            if matches!(
-                kind,
-                crate::tui::state::PlayerKind::Vlc | crate::tui::state::PlayerKind::Iina
-            ) && let Some(url) = subtitle
+            if matches!(kind, PlayerKind::Vlc | PlayerKind::Iina)
+                && let Some(url) = subtitle
                 && let Ok(Ok(response)) =
                     tokio::time::timeout(std::time::Duration::from_secs(30), client.get(url).send())
                         .await
@@ -182,8 +216,13 @@ impl App {
                 }
             }
 
-            let mut command =
-                crate::tui::player::command(kind, &link, local_subtitle.as_deref(), &headers);
+            let mut command = crate::tui::player::command(
+                kind,
+                &link,
+                local_subtitle.as_deref(),
+                &headers,
+                &resume_options,
+            );
             command.stdout(std::process::Stdio::null());
             command.stderr(std::process::Stdio::null());
 
@@ -205,6 +244,50 @@ impl App {
                             let _ = child.wait();
                             let _ = std::fs::remove_file(path);
                         });
+                    }
+
+                    if let Some(ctx) = resume_ctx {
+                        let target = crate::tui::player_ipc::ResumeTarget {
+                            subject_id: ctx.subject_id,
+                            resource_id: ctx.resource_id,
+                            title: ctx.title,
+                            season: ctx.season,
+                            episode: ctx.episode,
+                        };
+                        let tracker_sender = sender.clone();
+                        match kind {
+                            PlayerKind::Vlc => {
+                                active_trackers
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let (port, password) = vlc_http;
+                                tokio::spawn(async move {
+                                    crate::tui::player_ipc::track_vlc(
+                                        port,
+                                        password,
+                                        target,
+                                        tracker_sender,
+                                    )
+                                    .await;
+                                    active_trackers
+                                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                });
+                            }
+                            PlayerKind::Mpv => {
+                                active_trackers
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                tokio::spawn(async move {
+                                    crate::tui::player_ipc::track_mpv(
+                                        mpv_ipc_path,
+                                        target,
+                                        tracker_sender,
+                                    )
+                                    .await;
+                                    active_trackers
+                                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                });
+                            }
+                            PlayerKind::Iina => {}
+                        }
                     }
                 }
                 Err(error) => {
@@ -442,6 +525,38 @@ impl App {
             .and_then(|file| file.get("resourceId"))
             .and_then(|r| r.as_str())
             .map(|s| s.to_string())
+    }
+
+    /// Builds the "Continue Watching" identity for whatever is about to
+    /// play, if there's enough context to attribute progress to it. Only
+    /// MovieBox streams carry the subject/resource ids this is keyed on.
+    fn resume_context(&self) -> Option<ResumeContext> {
+        if self.state.active_provider != ProviderKind::MovieBox
+            || self.state.active_screen != Screen::Details
+        {
+            return None;
+        }
+        let subject_id = self.state.active_subject_id.clone()?;
+        let resource_id = self.get_selected_resource_id()?;
+        let details = self.state.selected_details.as_ref()?;
+        let title = details
+            .get("title")
+            .and_then(|t| t.as_str())
+            .unwrap_or("Unknown")
+            .to_string();
+        let is_series = details
+            .get("stype")
+            .or_else(|| details.get("subjectType"))
+            .and_then(|t| t.as_i64())
+            .is_some_and(|t| t == 2);
+
+        Some(ResumeContext {
+            subject_id,
+            resource_id,
+            title,
+            season: is_series.then_some(self.state.selected_season),
+            episode: is_series.then_some(self.state.selected_episode),
+        })
     }
 
     fn get_selected_release(&self) -> Option<Release> {
@@ -758,19 +873,53 @@ impl App {
                 self.state.dirty = false;
             }
 
+            let mut should_quit = false;
             tokio::select! {
                 Some(action) = events.next() => {
-                    if let Some(quit) = self.handle_action(action).await {
-                        return Ok(quit);
+                    if self.handle_action(action).await.is_some() {
+                        should_quit = true;
                     }
                 }
                 Some(action) = self.action_receiver.recv() => {
-                    if let Some(quit) = self.handle_action(action).await {
-                        return Ok(quit);
+                    if self.handle_action(action).await.is_some() {
+                        should_quit = true;
                     }
                 }
             }
+            if should_quit {
+                break;
+            }
         }
+
+        // A player launched from here is tracked by a background task tied
+        // to this process (see player_ipc); if we exited outright while one
+        // is still running, that task would be killed along with us and
+        // any further playback progress would silently go untracked. So
+        // hand the terminal back immediately but keep the process alive,
+        // still saving progress, until the player(s) actually close.
+        if self.active_trackers.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            let _ = crossterm::execute!(
+                std::io::stdout(),
+                crossterm::cursor::Show,
+                crossterm::event::DisableMouseCapture,
+                crossterm::event::DisableFocusChange,
+                crossterm::terminal::LeaveAlternateScreen
+            );
+            let _ = crossterm::terminal::disable_raw_mode();
+            println!(
+                "MovieBox-Tui: still tracking playback in the background — this window will close once the player exits."
+            );
+            while self.active_trackers.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                match self.action_receiver.recv().await {
+                    Some(action) => {
+                        self.handle_action(action).await;
+                    }
+                    None => break,
+                }
+            }
+        }
+
+        Ok(())
     }
 
     async fn handle_action(&mut self, action: Action) -> Option<()> {
@@ -2194,6 +2343,7 @@ impl App {
 
                     let sender = self.action_sender.clone();
                     let req_client = self.client.http_client().clone();
+                    let ua = self.client.user_agent().to_string();
                     tokio::spawn(async move {
                         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
                         for (id, _stype, cover_url) in results_to_fetch {
@@ -2201,11 +2351,12 @@ impl App {
                                 let permit = sem.clone().acquire_owned().await.ok();
                                 let tx = sender.clone();
                                 let client = req_client.clone();
+                                let ua = ua.clone();
                                 tokio::spawn(async move {
                                     let _permit = permit;
                                     if let Ok(resp) = client
                                         .get(&url)
-                                        .header("User-Agent", "MovieBox-Tui/1.0")
+                                        .header("User-Agent", ua)
                                         .send()
                                         .await
                                     {
@@ -2404,6 +2555,7 @@ impl App {
 
                     let sender = self.action_sender.clone();
                     let req_client = self.client.http_client().clone();
+                    let ua = self.client.user_agent().to_string();
                     tokio::spawn(async move {
                         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
                         for (id, _stype, cover_url) in results_to_fetch {
@@ -2411,11 +2563,12 @@ impl App {
                                 let permit = sem.clone().acquire_owned().await.ok();
                                 let tx = sender.clone();
                                 let client = req_client.clone();
+                                let ua = ua.clone();
                                 tokio::spawn(async move {
                                     let _permit = permit;
                                     if let Ok(resp) = client
                                         .get(&url)
-                                        .header("User-Agent", "MovieBox-Tui/1.0")
+                                        .header("User-Agent", ua)
                                         .send()
                                         .await
                                     {
@@ -2487,6 +2640,17 @@ impl App {
                 }
                 match self.state.active_screen {
                     Screen::Startup => {}
+                    Screen::Home
+                        if !self.state.is_tv_mode
+                            && self.state.search_query.is_empty()
+                            && self.state.search_results.is_empty()
+                            && !self.state.watch_progress.is_empty() =>
+                    {
+                        let current = self.state.continue_watching_state.selected().unwrap_or(0);
+                        if current > 0 {
+                            self.state.continue_watching_state.select(Some(current - 1));
+                        }
+                    }
                     Screen::Home => {
                         let current = self.state.search_list_state.selected().unwrap_or(0);
                         if current > 0 {
@@ -2564,6 +2728,17 @@ impl App {
                 }
                 match self.state.active_screen {
                     Screen::Startup => {}
+                    Screen::Home
+                        if !self.state.is_tv_mode
+                            && self.state.search_query.is_empty()
+                            && self.state.search_results.is_empty()
+                            && !self.state.watch_progress.is_empty() =>
+                    {
+                        let current = self.state.continue_watching_state.selected().unwrap_or(0);
+                        if current + 1 < self.state.watch_progress.len() {
+                            self.state.continue_watching_state.select(Some(current + 1));
+                        }
+                    }
                     Screen::Home => {
                         let current = self.state.search_list_state.selected().unwrap_or(0);
                         if current + 1 < self.state.search_results.len() {
@@ -2774,6 +2949,38 @@ impl App {
                         .ok();
                     return None;
                 }
+                if self.state.active_screen == Screen::Home
+                    && !self.state.is_tv_mode
+                    && self.state.search_query.is_empty()
+                    && self.state.search_results.is_empty()
+                    && !self.state.watch_progress.is_empty()
+                {
+                    let idx = self.state.continue_watching_state.selected().unwrap_or(0);
+                    if let Some(entry) = self.state.watch_progress.get(idx).cloned() {
+                        self.state.active_screen = Screen::Details;
+                        self.state.selected_details = None;
+                        self.state.selected_resources = None;
+                        self.state.is_loading = true;
+                        self.state.is_fetching_streams = false;
+                        self.state.stream_error = None;
+                        self.state.resource_list_state.select(None);
+                        self.state.language_list_state.select(Some(0));
+                        self.state.season_list_state.select(Some(0));
+                        self.state.episode_list_state.select(Some(0));
+                        self.state.language_chosen = false;
+                        self.state.poster_image = None;
+                        self.state.available_seasons.clear();
+                        self.state.status_message =
+                            format!("Loading details for {}...", entry.title);
+                        self.state.status_timer = 150;
+
+                        let sender = self.action_sender.clone();
+                        sender
+                            .send(Action::FetchDetails(entry.subject_id, false))
+                            .ok();
+                    }
+                    return None;
+                }
                 if self.state.active_screen == Screen::Home {
                     let idx_opt = self.state.search_list_state.selected();
                     let item_opt =
@@ -2967,6 +3174,7 @@ impl App {
                         let tx = self.action_sender.clone();
                         let id2 = id.clone();
                         let client = self.client.http_client().clone();
+                        let ua = self.client.user_agent().to_string();
                         tokio::spawn(async move {
                             if let Ok(Some(bytes)) = tokio::task::spawn_blocking({
                                 let id_clone = id2.clone();
@@ -2986,7 +3194,7 @@ impl App {
                             }
                             if let Ok(resp) = client
                                 .get(&url)
-                                .header("User-Agent", "MovieBox-Tui/1.0")
+                                .header("User-Agent", ua)
                                 .send()
                                 .await
                             {
@@ -3087,6 +3295,7 @@ impl App {
                     let action_tx = self.action_sender.clone();
                     let id_clone = id.clone();
                     let provider = self.state.active_provider;
+                    let ua = self.client.user_agent().to_string();
                     tokio::spawn(async move {
                         if let Ok(Some(bytes)) = tokio::task::spawn_blocking({
                             let id_clone = id_clone.clone();
@@ -3116,7 +3325,7 @@ impl App {
                             .unwrap_or_default();
                         if let Ok(resp) = client
                             .get(&url_clone)
-                            .header("User-Agent", "MovieBox-Tui/1.0")
+                            .header("User-Agent", ua)
                             .send()
                             .await
                         {
@@ -3575,6 +3784,7 @@ impl App {
                         let action_tx = self.action_sender.clone();
                         let id_clone = id.clone();
                         let provider = context.provider;
+                        let ua = self.client.user_agent().to_string();
                         tokio::spawn(async move {
                             if let Ok(Some(bytes)) = tokio::task::spawn_blocking({
                                 let id_clone = id_clone.clone();
@@ -3602,7 +3812,7 @@ impl App {
                             let client = reqwest::Client::new();
                             if let Ok(resp) = client
                                 .get(&url_clone)
-                                .header("User-Agent", "MovieBox-Tui/1.0")
+                                .header("User-Agent", ua)
                                 .send()
                                 .await
                             {
@@ -4480,6 +4690,22 @@ impl App {
                     return None;
                 }
                 self.launch_player(kind, source.url, source.subtitle, source.headers);
+            }
+            Action::UpdateWatchProgress(entry) => {
+                crate::tui::watch_progress::upsert(&mut self.state.watch_progress, entry);
+
+                let len = self.state.watch_progress.len();
+                if len == 0 {
+                    self.state.continue_watching_state.select(None);
+                } else {
+                    let clamped = self
+                        .state
+                        .continue_watching_state
+                        .selected()
+                        .unwrap_or(0)
+                        .min(len - 1);
+                    self.state.continue_watching_state.select(Some(clamped));
+                }
             }
             Action::CheckForUpdates => {
                 let update_sender = self.action_sender.clone();

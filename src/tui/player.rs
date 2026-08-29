@@ -15,11 +15,14 @@ pub fn detect() -> Vec<PlayerKind> {
         players.push(PlayerKind::Iina);
     }
 
-    if mpv_executable().is_some() {
-        players.push(PlayerKind::Mpv);
-    }
+    // VLC is preferred as the default player when both are installed;
+    // list order also drives the player-picker popup and which one Enter
+    // launches (`available_players.first()`).
     if vlc_executable().is_some() {
         players.push(PlayerKind::Vlc);
+    }
+    if mpv_executable().is_some() {
+        players.push(PlayerKind::Mpv);
     }
 
     players
@@ -32,16 +35,28 @@ pub fn supports_headers(kind: PlayerKind, headers: &[(String, String)]) -> bool 
         })
 }
 
+/// Resume position and per-launch tracking endpoints for "Continue
+/// Watching", threaded into the player's command line so the process can
+/// be seeked on start and polled for position afterwards (see
+/// `crate::tui::player_ipc`).
+#[derive(Debug, Clone, Default)]
+pub struct ResumeOptions {
+    pub position_secs: Option<f64>,
+    pub mpv_ipc_path: Option<String>,
+    pub vlc_http: Option<(u16, String)>,
+}
+
 pub fn command(
     kind: PlayerKind,
     url: &str,
     subtitle: Option<&str>,
     headers: &[(String, String)],
+    resume: &ResumeOptions,
 ) -> Command {
     match kind {
-        PlayerKind::Mpv => mpv_command(url, subtitle, headers, false),
+        PlayerKind::Mpv => mpv_command(url, subtitle, headers, false, resume),
         PlayerKind::Iina => iina_command(url, subtitle, headers),
-        PlayerKind::Vlc => vlc_command(url, subtitle, headers),
+        PlayerKind::Vlc => vlc_command(url, subtitle, headers, resume),
     }
 }
 
@@ -50,6 +65,7 @@ fn mpv_command(
     subtitle: Option<&str>,
     headers: &[(String, String)],
     iina: bool,
+    resume: &ResumeOptions,
 ) -> Command {
     let fallback = if cfg!(target_os = "windows") {
         "mpv.exe"
@@ -88,6 +104,12 @@ fn mpv_command(
             command.arg(format!("--sub-file={subtitle}"));
         }
     }
+    if let Some(secs) = resume.position_secs {
+        command.arg(format!("{prefix}start={secs}"));
+    }
+    if let Some(ipc_path) = &resume.mpv_ipc_path {
+        command.arg(format!("{prefix}input-ipc-server={ipc_path}"));
+    }
 
     command
 }
@@ -104,17 +126,22 @@ fn iina_command(url: &str, subtitle: Option<&str>, headers: &[(String, String)])
     } else {
         Command::new("iina")
     };
-    let mpv = mpv_command(url, subtitle, headers, true);
+    let mpv = mpv_command(url, subtitle, headers, true, &ResumeOptions::default());
     command.args(mpv.get_args());
     command
 }
 
 #[cfg(not(target_os = "macos"))]
 fn iina_command(url: &str, subtitle: Option<&str>, headers: &[(String, String)]) -> Command {
-    mpv_command(url, subtitle, headers, false)
+    mpv_command(url, subtitle, headers, false, &ResumeOptions::default())
 }
 
-fn vlc_command(url: &str, subtitle: Option<&str>, headers: &[(String, String)]) -> Command {
+fn vlc_command(
+    url: &str,
+    subtitle: Option<&str>,
+    headers: &[(String, String)],
+    resume: &ResumeOptions,
+) -> Command {
     let fallback = if cfg!(target_os = "windows") {
         "vlc.exe"
     } else {
@@ -140,6 +167,16 @@ fn vlc_command(url: &str, subtitle: Option<&str>, headers: &[(String, String)]) 
     }
     if let Some(subtitle) = subtitle {
         command.arg(format!("--sub-file={subtitle}"));
+    }
+    if let Some(secs) = resume.position_secs {
+        command.arg(format!("--start-time={}", secs as u64));
+    }
+    if let Some((port, password)) = &resume.vlc_http {
+        command
+            .arg("--extraintf=http")
+            .arg("--http-host=127.0.0.1")
+            .arg(format!("--http-port={port}"))
+            .arg(format!("--http-password={password}"));
     }
 
     command
